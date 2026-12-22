@@ -66,7 +66,7 @@ private val Panel = Color(0xFF111C2E)
 private val Field = Color(0xFF1E293B)
 private val Border = Color(0xFF475569)
 private val MainText = Color(0xFFEAF0FF)
-private const val DEFAULT_MODEL = "gemini-2.5-flash"
+private const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
 private const val IMAGE_MODEL = "gemini-2.5-flash-image"
 private const val DAILY_IMAGE_LIMIT = 75
 
@@ -647,12 +647,12 @@ fun askGemini(apiKey: String, model: String, allowProfanity: Boolean, history: L
     if (apiKey.isBlank()) return GeminiResult(error = "Добавь API-ключ Google AI Studio в настройках.")
     var connection: HttpURLConnection? = null
     return try {
-        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" + URLEncoder.encode(apiKey.trim(), "UTF-8")
+        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=" + URLEncoder.encode(apiKey.trim(), "UTF-8")
         connection = (URL(endpoint).openConnection() as HttpURLConnection).apply { requestMethod = "POST"; connectTimeout = 15000; readTimeout = 60000; doInput = true; doOutput = true; useCaches = false; setRequestProperty("Content-Type", "application/json; charset=UTF-8"); setRequestProperty("Accept", "application/json") }
         val contents = JSONArray()
         history.takeLast(30).forEach { m -> if (m.text.isNotBlank()) contents.put(JSONObject().put("role", if (m.fromUser) "user" else "model").put("parts", JSONArray().put(JSONObject().put("text", m.text)))) }
         val systemText = SYSTEM_PROMPT + if (allowProfanity) " Владелец разрешает дружеский неформальный стиль и мат." else ""
-        val body = JSONObject().put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemText)))).put("contents", contents).put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject()))).put("generationConfig", JSONObject().put("maxOutputTokens", 4096).put("thinkingConfig", JSONObject().put("includeThoughts", true).put("thinkingBudget", 1024)))
+        val body = JSONObject().put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemText)))).put("contents", contents).put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject()))).put("generationConfig", JSONObject().put("maxOutputTokens", 4096).put("thinkingConfig", JSONObject().put("includeThoughts", true).put("thinkingLevel", "MEDIUM")))
         val bytes = body.toString().toByteArray(Charsets.UTF_8); connection.setFixedLengthStreamingMode(bytes.size); connection.outputStream.use { it.write(bytes) }
         val status = connection.responseCode
         val response = (if (status in 200..299) connection.inputStream else connection.errorStream)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
