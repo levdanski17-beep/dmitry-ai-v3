@@ -548,7 +548,10 @@ private fun askGemini(
             requestMethod = "POST"
             connectTimeout = 15_000
             readTimeout = 60_000
+            doInput = true
             doOutput = true
+            useCaches = false
+            // Фиксированная длина ниже исключает Transfer-Encoding: chunked.
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             setRequestProperty("Accept", "application/json")
         }
@@ -575,8 +578,13 @@ private fun askGemini(
             .put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
             .put("generationConfig", JSONObject().put("temperature", 0.7).put("maxOutputTokens", 2048))
 
+        // HTTP 411 fix: Content-Length равен точному числу UTF-8 байтов тела.
+        // HttpURLConnection отправляет этот размер и не использует chunked encoding.
+        val requestBytes = requestBody.toString().toByteArray(Charsets.UTF_8)
+        connection.setFixedLengthStreamingMode(requestBytes.size)
         connection.outputStream.use { output ->
-            output.write(requestBody.toString().toByteArray(Charsets.UTF_8))
+            output.write(requestBytes)
+            output.flush()
         }
 
         val status = connection.responseCode
@@ -586,6 +594,7 @@ private fun askGemini(
         if (status !in 200..299) {
             val message = when (status) {
                 400 -> "Google не принял запрос. Проверь модель и параметры."
+                411 -> "Ошибка запроса (411). Проверьте настройки подключения"
                 403 -> "Нет доступа к Gemini. Проверь API-ключ и доступ к API."
                 404 -> "Модель не найдена или недоступна этому проекту. Проверь ID модели в настройках."
                 429 -> "Лимит запросов исчерпан. Подожди немного и повтори."
