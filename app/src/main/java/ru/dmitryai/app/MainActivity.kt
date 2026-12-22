@@ -15,7 +15,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -34,6 +35,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -46,7 +48,16 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.Locale
+
+private val AppBackground = Color(0xFF0B1220)
+private val Panel = Color(0xFF111C2E)
+private val Field = Color(0xFF1E293B)
+private val Border = Color(0xFF475569)
+private val MainText = Color(0xFFEAF0FF)
+private const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -54,22 +65,27 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
-                    background = Color(0xFF0B1220),
-                    surface = Color(0xFF151F33),
-                    primary = Color(0xFF2F80FF)
+                    background = AppBackground,
+                    surface = Panel,
+                    primary = Color(0xFF3B82F6),
+                    onBackground = MainText,
+                    onSurface = MainText
+                ),
+                typography = Typography(
+                    bodyLarge = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Default, fontSize = 14.sp),
+                    bodyMedium = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Default, fontSize = 14.sp),
+                    bodySmall = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Default, fontSize = 12.sp),
+                    titleLarge = MaterialTheme.typography.titleLarge.copy(fontFamily = FontFamily.Default, fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
+                    titleMedium = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Default, fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+                    labelLarge = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Default, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 )
-            ) {
-                App()
-            }
+            ) { App() }
         }
     }
 }
 
-data class ChatMessage(
-    val fromUser: Boolean,
-    val text: String,
-    val image: Bitmap? = null
-)
+data class ChatMessage(val fromUser: Boolean, val text: String, val image: Bitmap? = null)
+private data class GeminiResult(val text: String = "", val error: String? = null)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -77,7 +93,7 @@ fun App() {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("dmitry", Context.MODE_PRIVATE) }
     var apiKey by remember { mutableStateOf(prefs.getString("gemini_key", "") ?: "") }
-    var model by remember { mutableStateOf(prefs.getString("gemini_model", "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite") }
+    var model by remember { mutableStateOf(prefs.getString("gemini_model", DEFAULT_MODEL) ?: DEFAULT_MODEL) }
     var ttsEnabled by remember { mutableStateOf(prefs.getBoolean("tts_enabled", true)) }
     var allowProfanity by remember { mutableStateOf(prefs.getBoolean("allow_profanity", false)) }
     var showSettings by remember { mutableStateOf(false) }
@@ -88,17 +104,19 @@ fun App() {
     var lastFailedPrompt by remember { mutableStateOf<String?>(null) }
     var showImageDialog by remember { mutableStateOf(false) }
     var imagePrompt by remember { mutableStateOf("") }
-
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     val ttsRef = remember { mutableStateOf<TextToSpeech?>(null) }
+
     DisposableEffect(Unit) {
         var engine: TextToSpeech? = null
         engine = TextToSpeech(context.applicationContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
-                val res = engine?.setLanguage(Locale("ru", "RU"))
-                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                val languageResult = engine?.setLanguage(Locale("ru", "RU"))
+                if (languageResult == TextToSpeech.LANG_MISSING_DATA || languageResult == TextToSpeech.LANG_NOT_SUPPORTED) {
                     engine?.language = Locale.getDefault()
                 }
-                engine?.setSpeechRate(1.05f)
+                engine?.setSpeechRate(1.0f)
                 ttsRef.value = engine
             }
         }
@@ -109,59 +127,66 @@ fun App() {
     }
 
     val speechLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val results = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-        if (!results.isNullOrEmpty()) input = results[0]
+        result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { input = it }
     }
-
-    val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
         if (messages.isEmpty()) {
             messages.add(
                 ChatMessage(
-                    fromUser = false,
-                    text = if (apiKey.isBlank())
-                        "Привет! Я Дмитрий AI. Чтобы я заработал, открой настройки (шестерёнка справа сверху) и вставь бесплатный ключ Google AI Studio. Получить его можно на aistudio.google.com/apikey — карта не нужна."
+                    false,
+                    if (apiKey.isBlank())
+                        "Привет! Я Дмитрий AI. Открой настройки (шестерёнка) и добавь API-ключ Google AI Studio. Получить его можно на aistudio.google.com/apikey."
                     else
-                        "Привет! Я Дмитрий AI. Спроси что угодно — найду информацию в интернете, нарисую картинку или просто поболтаю."
+                        "Привет! Я Дмитрий AI. Спроси что угодно — помогу разобраться и просто поболтать."
                 )
             )
         }
     }
 
-    fun send(text: String) {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty() || sending) return
-        messages.add(ChatMessage(true, trimmed))
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+    }
+
+    fun send(text: String, addUserMessage: Boolean = true) {
+        val prompt = text.trim()
+        if (prompt.isEmpty() || sending) return
+        if (apiKey.isBlank()) {
+            apiError = "Добавь API-ключ Google AI Studio в настройках."
+            lastFailedPrompt = prompt
+            return
+        }
+        if (addUserMessage) messages.add(ChatMessage(true, prompt))
         input = ""
         apiError = null
-        lastFailedPrompt = trimmed
+        lastFailedPrompt = prompt
         sending = true
         scope.launch {
-            val result = withContext(Dispatchers.IO) { askGemini(apiKey, model, allowProfanity, messages.toList()) }
+            val result = withContext(Dispatchers.IO) {
+                askGemini(apiKey.trim(), model, allowProfanity, messages.toList())
+            }
             sending = false
             if (result.error != null) {
                 apiError = result.error
             } else {
-                val answer = result.text
-                messages.add(ChatMessage(false, answer))
+                messages.add(ChatMessage(false, result.text))
                 lastFailedPrompt = null
-                if (ttsEnabled) ttsRef.value?.speak(answer, TextToSpeech.QUEUE_FLUSH, null, "dmitry")
+                if (ttsEnabled) ttsRef.value?.speak(result.text, TextToSpeech.QUEUE_FLUSH, null, "dmitry")
             }
         }
     }
 
     fun generateImage(prompt: String) {
-        val p = prompt.trim()
-        if (p.isEmpty()) return
-        messages.add(ChatMessage(true, "Нарисуй: $p"))
+        val cleanPrompt = prompt.trim()
+        if (cleanPrompt.isEmpty() || sending) return
+        messages.add(ChatMessage(true, "Нарисуй: $cleanPrompt"))
         sending = true
         scope.launch {
-            val url = "https://image.pollinations.ai/prompt/" +
-                URLEncoder.encode(p, "UTF-8") +
+            val imageUrl = "https://image.pollinations.ai/prompt/" +
+                URLEncoder.encode(cleanPrompt, "UTF-8") +
                 "?width=1024&height=1024&nologo=true&seed=" + System.currentTimeMillis()
-            val bmp = withContext(Dispatchers.IO) { loadBitmap(url) }
-            if (bmp != null) messages.add(ChatMessage(false, "", bmp))
+            val bitmap = withContext(Dispatchers.IO) { loadBitmap(imageUrl) }
+            if (bitmap != null) messages.add(ChatMessage(false, "", bitmap))
             else messages.add(ChatMessage(false, "Не получилось загрузить картинку. Проверь интернет и попробуй ещё раз."))
             sending = false
         }
@@ -179,11 +204,12 @@ fun App() {
             onAllowProfanityChange = { allowProfanity = it },
             onSave = {
                 prefs.edit()
-                    .putString("gemini_key", apiKey)
-                    .putString("gemini_model", model)
+                    .putString("gemini_key", apiKey.trim())
+                    .putString("gemini_model", model.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL })
                     .putBoolean("tts_enabled", ttsEnabled)
                     .putBoolean("allow_profanity", allowProfanity)
                     .apply()
+                model = model.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }
                 showSettings = false
             },
             onTestVoice = {
@@ -199,60 +225,85 @@ fun App() {
     }
 
     Scaffold(
-        containerColor = Color(0xFF0B1220),
+        modifier = Modifier.fillMaxSize(),
+        containerColor = AppBackground,
+        contentWindowInsets = WindowInsets(0),
         topBar = {
             TopAppBar(
+                modifier = Modifier.heightIn(min = 52.dp),
                 title = {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Color(0xFF1E293B)).padding(horizontal = 4.dp, vertical = 3.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                            .background(Field).padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Image(
                             painter = painterResource(R.drawable.ic_launcher_photo),
                             contentDescription = null,
-                            modifier = Modifier.size(38.dp).clip(CircleShape),
+                            modifier = Modifier.size(34.dp).clip(CircleShape),
                             contentScale = ContentScale.Crop
                         )
-                        Spacer(Modifier.width(10.dp))
-                        Column {
-                            Text("Дмитрий AI", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                        Spacer(Modifier.width(8.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text("Дмитрий AI", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
                             Text(
-                                if (apiKey.isBlank()) "Ключ не задан" else "Онлайн • Gemini",
+                                if (apiKey.isBlank()) "Ключ не задан" else "Онлайн • GEMINI",
                                 fontSize = 11.sp,
-                                color = Color(0xFF8FA3C8)
+                                color = Color(0xFF9FB2D0)
                             )
                         }
                     }
                 },
                 actions = {
-                    IconButton(onClick = { showSettings = true }) {
+                    IconButton(onClick = { showSettings = true }, modifier = Modifier.size(44.dp)) {
                         Icon(Icons.Filled.Settings, contentDescription = "Настройки", tint = Color.White)
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color(0xFF0B1220),
-                    titleContentColor = Color.White
-                )
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = AppBackground, titleContentColor = Color.White)
             )
         },
         bottomBar = {
-            Surface(color = Color(0xFF111C2E), modifier = Modifier.navigationBarsPadding().imePadding(), tonalElevation = 6.dp) {
-                Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) {
-                    if (apiError != null) {
-                        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Color(0xFF4A2025)).padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(apiError.orEmpty(), color = Color(0xFFFFD6D6), fontSize = 12.sp, modifier = Modifier.weight(1f))
-                            TextButton(onClick = { apiError = null; lastFailedPrompt?.let { send(it) } }) { Text("Повторить", color = Color.White) }
-                            IconButton(onClick = { apiError = null }, modifier = Modifier.size(44.dp)) { Text("×", color = Color.White, fontSize = 22.sp) }
+            Surface(
+                color = Panel,
+                tonalElevation = 4.dp,
+                modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding()
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth()
+                        .padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp)
+                ) {
+                    apiError?.let { error ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 3.dp)
+                                .clip(RoundedCornerShape(10.dp)).background(Color(0xFF54252A))
+                                .padding(start = 10.dp, end = 3.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(error, color = Color(0xFFFFD9D9), fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.weight(1f))
+                            TextButton(
+                                onClick = { lastFailedPrompt?.let { send(it, addUserMessage = false) } },
+                                enabled = !sending,
+                                contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp)
+                            ) { Text("Повторить", color = Color.White, fontSize = 12.sp) }
+                            IconButton(onClick = { apiError = null }, modifier = Modifier.size(36.dp)) {
+                                Text("×", color = Color.White, fontSize = 20.sp)
+                            }
                         }
-                        Spacer(Modifier.height(8.dp))
                     }
                     if (sending) {
                         LinearProgressIndicator(
                             modifier = Modifier.fillMaxWidth().height(2.dp),
-                            color = Color(0xFF2F80FF),
-                            trackColor = Color(0xFF1A2438)
+                            color = Color(0xFF3B82F6),
+                            trackColor = Field
                         )
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = { showImageDialog = true }, enabled = !sending) {
-                            Icon(Icons.Filled.Photo, contentDescription = "Картинка", tint = Color.White)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        IconButton(onClick = { showImageDialog = true }, enabled = !sending, modifier = Modifier.size(40.dp)) {
+                            Icon(Icons.Filled.Photo, contentDescription = "Прикрепить изображение", tint = Color(0xFFCBD5E1))
                         }
                         IconButton(
                             onClick = {
@@ -261,100 +312,116 @@ fun App() {
                                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU")
                                     putExtra(RecognizerIntent.EXTRA_PROMPT, "Скажи запрос…")
                                 }
-                                try { speechLauncher.launch(intent) } catch (_: Exception) {}
+                                try { speechLauncher.launch(intent) } catch (_: Exception) { apiError = "Голосовой ввод недоступен на этом устройстве." }
                             },
-                            enabled = !sending
+                            enabled = !sending,
+                            modifier = Modifier.size(40.dp)
                         ) {
-                            Icon(Icons.Filled.Mic, contentDescription = "Голос", tint = Color.White)
+                            Icon(Icons.Filled.Mic, contentDescription = "Голосовой ввод", tint = Color(0xFFCBD5E1))
                         }
                         OutlinedTextField(
                             value = input,
                             onValueChange = { input = it },
                             modifier = Modifier.weight(1f),
-                            placeholder = { Text("Напиши сообщение…", color = Color(0xFFCBD5E1)) },
-                            maxLines = 4,
-                            shape = RoundedCornerShape(20.dp),
+                            placeholder = { Text("Сообщение…", color = Color(0xFFCBD5E1), fontSize = 14.sp) },
+                            textStyle = androidx.compose.ui.text.TextStyle(
+                                color = Color.White, fontSize = 14.sp, fontFamily = FontFamily.Default
+                            ),
+                            maxLines = 3,
+                            shape = RoundedCornerShape(14.dp),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = Color(0xFF3B82F6),
-                                unfocusedBorderColor = Color(0xFF475569),
-                                unfocusedContainerColor = Color(0xFF1E293B),
-                                focusedContainerColor = Color(0xFF1E293B),
+                                unfocusedBorderColor = Border,
+                                focusedContainerColor = Field,
+                                unfocusedContainerColor = Field,
                                 focusedTextColor = Color.White,
                                 unfocusedTextColor = Color.White,
-                                cursorColor = Color(0xFF2F80FF)
+                                cursorColor = Color(0xFF60A5FA)
                             )
                         )
-                        IconButton(onClick = { send(input) }, enabled = !sending && input.isNotBlank()) {
+                        IconButton(
+                            onClick = { send(input) },
+                            enabled = !sending && input.isNotBlank(),
+                            modifier = Modifier.size(40.dp)
+                        ) {
                             Icon(
                                 Icons.Filled.Send,
                                 contentDescription = "Отправить",
-                                tint = if (input.isNotBlank()) Color(0xFF3B82F6) else Color(0xFFCBD5E1)
+                                tint = if (input.isNotBlank() && !sending) Color(0xFF3B82F6) else Color(0xFFCBD5E1)
                             )
                         }
                     }
                 }
             }
         }
-    ) { padding ->
+    ) { _ ->
         LazyColumn(
-            modifier = Modifier.padding(padding).fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            state = listState,
+            modifier = Modifier.fillMaxSize().imePadding(),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            itemsIndexed(messages) { _, msg -> MessageBubble(msg) }
+            items(messages) { message -> MessageBubble(message) }
         }
     }
 
     if (showImageDialog) {
         AlertDialog(
             onDismissRequest = { showImageDialog = false },
-            title = { Text("Что нарисовать?") },
+            title = { Text("Что нарисовать?", fontSize = 16.sp) },
             text = {
                 OutlinedTextField(
                     value = imagePrompt,
                     onValueChange = { imagePrompt = it },
                     placeholder = { Text("Опиши картинку…") },
-                    singleLine = false
+                    textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp, fontFamily = FontFamily.Default)
                 )
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val p = imagePrompt
+                    val prompt = imagePrompt
                     showImageDialog = false
                     imagePrompt = ""
-                    generateImage(p)
+                    generateImage(prompt)
                 }) { Text("Нарисовать") }
             },
-            dismissButton = {
-                TextButton(onClick = { showImageDialog = false }) { Text("Отмена") }
-            }
+            dismissButton = { TextButton(onClick = { showImageDialog = false }) { Text("Отмена") } },
+            containerColor = Panel,
+            titleContentColor = Color.White,
+            textContentColor = MainText
         )
     }
 }
 
 @Composable
 fun MessageBubble(msg: ChatMessage) {
-    val isUser = msg.fromUser
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
+        horizontalArrangement = if (msg.fromUser) Arrangement.End else Arrangement.Start
     ) {
         Column(
-            modifier = Modifier
-                .widthIn(max = 310.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .background(if (isUser) Color(0xFF1E5BB8) else Color(0xFF1A2438))
-                .padding(horizontal = 14.dp, vertical = 10.dp)
+            modifier = Modifier.widthIn(max = 310.dp, min = 0.dp)
+                .fillMaxWidth(0.85f)
+                .clip(RoundedCornerShape(15.dp))
+                .background(if (msg.fromUser) Color(0xFF1E5BB8) else Color(0xFF1A2438))
+                .padding(horizontal = 10.dp, vertical = 8.dp)
         ) {
             if (msg.text.isNotBlank()) {
-                Text(msg.text, color = Color(0xFFEAF0FF), fontSize = 15.sp, lineHeight = 21.sp)
+                Text(
+                    msg.text,
+                    color = MainText,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    fontFamily = FontFamily.Default,
+                    fontWeight = FontWeight.Normal
+                )
             }
-            if (msg.image != null) {
-                Spacer(Modifier.height(8.dp))
+            msg.image?.let { bitmap ->
+                Spacer(Modifier.height(6.dp))
                 Image(
-                    bitmap = msg.image.asImageBitmap(),
-                    contentDescription = null,
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)),
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = "Сгенерированное изображение",
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)),
                     contentScale = ContentScale.FillWidth
                 )
             }
@@ -379,170 +446,210 @@ fun SettingsScreen(
     onBack: () -> Unit
 ) {
     Scaffold(
+        modifier = Modifier.fillMaxSize().navigationBarsPadding(),
         topBar = {
             TopAppBar(
-                title = { Text("Настройки") },
+                title = { Text("Настройки", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.Filled.ArrowBack, contentDescription = "Назад")
+                    IconButton(onClick = onBack, modifier = Modifier.size(44.dp)) {
+                        Icon(Icons.Filled.ArrowBack, contentDescription = "Назад", tint = Color.White)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color(0xFF0B1220),
+                    containerColor = AppBackground,
                     titleContentColor = Color.White,
                     navigationIconContentColor = Color.White
                 )
             )
         },
-        containerColor = Color(0xFF0B1220)
+        containerColor = AppBackground
     ) { padding ->
-        Column(modifier = Modifier.padding(padding).padding(16.dp).fillMaxSize()) {
-            Text("Ключ Google AI Studio", color = Color.White, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(6.dp))
+        Column(
+            modifier = Modifier.fillMaxSize().padding(padding).imePadding()
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+        ) {
+            Text("Ключ Google AI Studio", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            Spacer(Modifier.height(5.dp))
             OutlinedTextField(
                 value = apiKey,
                 onValueChange = onApiKeyChange,
                 modifier = Modifier.fillMaxWidth(),
                 placeholder = { Text("AIza…") },
                 singleLine = true,
+                textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp, fontFamily = FontFamily.Default),
                 visualTransformation = PasswordVisualTransformation(),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White
+                    unfocusedTextColor = Color.White,
+                    focusedBorderColor = Color(0xFF3B82F6),
+                    unfocusedBorderColor = Border,
+                    focusedContainerColor = Field,
+                    unfocusedContainerColor = Field
                 )
             )
             Spacer(Modifier.height(4.dp))
-            Text("Бесплатно получить: aistudio.google.com/apikey", color = Color(0xFF8FA3C8), fontSize = 12.sp)
-
-            Spacer(Modifier.height(16.dp))
-            Text("Модель Gemini", color = Color.White, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(6.dp))
+            Text("Ключ можно создать на aistudio.google.com/apikey", color = Color(0xFF9FB2D0), fontSize = 12.sp)
+            Spacer(Modifier.height(12.dp))
+            Text("Модель Gemini", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            Spacer(Modifier.height(5.dp))
             OutlinedTextField(
                 value = model,
                 onValueChange = onModelChange,
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
+                textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp, fontFamily = FontFamily.Default),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White
+                    unfocusedTextColor = Color.White,
+                    focusedBorderColor = Color(0xFF3B82F6),
+                    unfocusedBorderColor = Border,
+                    focusedContainerColor = Field,
+                    unfocusedContainerColor = Field
                 )
             )
-
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Озвучивать ответы", color = Color.White, modifier = Modifier.weight(1f))
+                Text("Озвучивать ответы", color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f))
                 Switch(checked = ttsEnabled, onCheckedChange = onTtsChange)
             }
-
-            Spacer(Modifier.height(16.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Разрешить мат", color = Color.White, modifier = Modifier.weight(1f))
+                Text("Разрешить мат", color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f))
                 Switch(checked = allowProfanity, onCheckedChange = onAllowProfanityChange)
             }
-
-            Spacer(Modifier.height(16.dp))
-            Button(onClick = onSave, modifier = Modifier.fillMaxWidth()) { Text("Сохранить") }
-            Spacer(Modifier.height(8.dp))
-            OutlinedButton(onClick = onTestVoice, modifier = Modifier.fillMaxWidth()) { Text("Проверить голос") }
-            Spacer(Modifier.height(8.dp))
-            OutlinedButton(onClick = onClearHistory, modifier = Modifier.fillMaxWidth()) { Text("Очистить историю чата") }
+            Spacer(Modifier.height(10.dp))
+            Button(onClick = onSave, modifier = Modifier.fillMaxWidth().height(44.dp)) { Text("Сохранить") }
+            Spacer(Modifier.height(7.dp))
+            OutlinedButton(onClick = onTestVoice, modifier = Modifier.fillMaxWidth().height(42.dp)) { Text("Проверить голос") }
+            Spacer(Modifier.height(7.dp))
+            OutlinedButton(onClick = onClearHistory, modifier = Modifier.fillMaxWidth().height(42.dp)) { Text("Очистить историю чата") }
         }
     }
 }
 
 private const val SYSTEM_PROMPT =
-    "Ты Дмитрий AI — дружелюбный и полезный личный помощник. Отвечай на русском языке, по делу, ясно и кратко. Если пользователь спрашивает о свежих событиях, ценах, погоде или фактах, используй Google Search и опирайся на найденные источники. Никогда не выдумывай ссылки и факты."
+    "Ты Дмитрий AI — дружелюбный и полезный личный помощник. Отвечай на русском языке, по делу, ясно и кратко. Если пользователь спрашивает о свежих событиях, ценах, погоде или фактах, используй Google Search и опирайся на найденные источники. Не выдумывай ссылки и факты."
 
-private data class GeminiResult(val text: String = "", val error: String? = null)\n\nprivate fun askGemini(apiKey: String, model: String, allowProfanity: Boolean, history: List<ChatMessage>): GeminiResult {
-    if (apiKey.isBlank()) {
-        return GeminiResult(error = "Добавь API-ключ Google AI Studio в настройках.")
-    }
-    var conn: HttpURLConnection? = null
+private fun askGemini(
+    apiKey: String,
+    model: String,
+    allowProfanity: Boolean,
+    history: List<ChatMessage>
+): GeminiResult {
+    if (apiKey.isBlank()) return GeminiResult(error = "Добавь API-ключ Google AI Studio в настройках.")
+
+    var connection: HttpURLConnection? = null
     return try {
-        val safeModel = model.trim().removePrefix("models/").ifBlank { "gemini-3.5-flash-lite" }
-        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$safeModel:generateContent?key=${URLEncoder.encode(apiKey.trim(), "UTF-8")}")
-        conn = (url.openConnection() as HttpURLConnection).apply {
+        // Gemini REST ожидает ID без префикса "models/" в URL.
+        val modelId = model.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }
+        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent?key=" +
+            URLEncoder.encode(apiKey.trim(), "UTF-8")
+
+        connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 20000
-            readTimeout = 90000
+            connectTimeout = 15_000
+            readTimeout = 60_000
             doOutput = true
-            setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("x-goog-api-key", apiKey.trim())
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            setRequestProperty("Accept", "application/json")
         }
+
         val contents = JSONArray()
-        history.takeLast(20).forEach { msg ->
-            contents.put(
-                JSONObject()
-                    .put("role", if (msg.fromUser) "user" else "model")
-                    .put("parts", JSONArray().put(JSONObject().put("text", msg.text.ifBlank { "[изображение]" })))
-            )
+        history.takeLast(30).forEach { message ->
+            // Изображения из локального UI не передаются в историю Gemini в этой версии.
+            if (message.text.isNotBlank()) {
+                contents.put(
+                    JSONObject()
+                        .put("role", if (message.fromUser) "user" else "model")
+                        .put("parts", JSONArray().put(JSONObject().put("text", message.text)))
+                )
+            }
         }
-        val systemPrompt = if (allowProfanity) {
+
+        val systemText = if (allowProfanity) {
             "$SYSTEM_PROMPT Владелец разрешает общаться с ним неформально, с матом и крепкими выражениями, как близкий друг. Это дружеский стиль с владельцем, а не травля других людей."
-        } else {
-            SYSTEM_PROMPT
-        }
-        val body = JSONObject()
-            .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
+        } else SYSTEM_PROMPT
+
+        val requestBody = JSONObject()
+            .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemText))))
             .put("contents", contents)
             .put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
             .put("generationConfig", JSONObject().put("temperature", 0.7).put("maxOutputTokens", 2048))
 
-        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-
-        val code = conn.responseCode
-        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-
-        if (code !in 200..299) {
-            val detail = try {
-                JSONObject(raw).optJSONObject("error")?.optString("message") ?: raw
-            } catch (_: Exception) { raw }
-            val friendly = when (code) {\n                400 -> "Запрос не принят. Проверь сообщение или настройки модели."\n                403 -> "Google отклонил ключ или доступ к API. Проверь API-ключ."\n                404 -> "Модель не найдена. Выбери gemini-3.5-flash-lite в настройках."\n                429 -> "Слишком много запросов. Подожди немного и повтори."\n                in 500..599 -> "Сервис Gemini временно недоступен. Попробуй позже."\n                else -> "Не удалось получить ответ от Gemini (код $code)."\n            }\n            return GeminiResult(error = friendly)
+        connection.outputStream.use { output ->
+            output.write(requestBody.toString().toByteArray(Charsets.UTF_8))
         }
 
-        val json = JSONObject(raw)
-        val cand = json.optJSONArray("candidates")?.optJSONObject(0)
-        val parts = cand?.optJSONObject("content")?.optJSONArray("parts")
-        val sb = StringBuilder()
+        val status = connection.responseCode
+        val responseStream = if (status in 200..299) connection.inputStream else connection.errorStream
+        val responseText = responseStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+
+        if (status !in 200..299) {
+            val message = when (status) {
+                400 -> "Google не принял запрос. Проверь модель и параметры."
+                403 -> "Нет доступа к Gemini. Проверь API-ключ и доступ к API."
+                404 -> "Модель не найдена или недоступна этому проекту. Проверь ID модели в настройках."
+                429 -> "Лимит запросов исчерпан. Подожди немного и повтори."
+                in 500..599 -> "Сервис Gemini временно недоступен. Попробуй позже."
+                else -> "Gemini вернул ошибку (HTTP $status)."
+            }
+            return GeminiResult(error = message)
+        }
+
+        val json = JSONObject(responseText)
+        val candidate = json.optJSONArray("candidates")?.optJSONObject(0)
+        val parts = candidate?.optJSONObject("content")?.optJSONArray("parts")
+        val answerBuilder = StringBuilder()
         if (parts != null) {
-            for (i in 0 until parts.length()) {
-                sb.append(parts.optJSONObject(i)?.optString("text").orEmpty())
+            for (index in 0 until parts.length()) {
+                val part = parts.optJSONObject(index)
+                val partText = part?.optString("text").orEmpty()
+                if (partText.isNotBlank()) answerBuilder.append(partText)
             }
         }
-        val grounding = cand?.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks")
-        if (grounding != null && grounding.length() > 0) {
-            val links = linkedSetOf<String>()
-            for (i in 0 until grounding.length()) {
-                val uri = grounding.optJSONObject(i)?.optJSONObject("web")?.optString("uri").orEmpty()
-                if (uri.startsWith("http")) links.add(uri)
+
+        val groundingChunks = candidate?.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks")
+        if (groundingChunks != null && groundingChunks.length() > 0) {
+            val sourceLinks = linkedSetOf<String>()
+            for (index in 0 until groundingChunks.length()) {
+                val uri = groundingChunks.optJSONObject(index)?.optJSONObject("web")?.optString("uri").orEmpty()
+                if (uri.startsWith("https://") || uri.startsWith("http://")) sourceLinks.add(uri)
             }
-            if (links.isNotEmpty()) {
-                sb.append("\n\nИсточники:\n")
-                links.take(5).forEach { sb.append("• ").append(it).append("\n") }
+            if (sourceLinks.isNotEmpty()) {
+                answerBuilder.append("\n\nИсточники:\n")
+                sourceLinks.take(5).forEach { answerBuilder.append("• ").append(it).append('\n') }
             }
         }
-        val answer = sb.toString().trim()\n        if (answer.isBlank()) GeminiResult(error = "Gemini вернул пустой ответ. Попробуй ещё раз.") else GeminiResult(text = answer)
-    } catch (e: Exception) {
-        GeminiResult(error = if (e is java.net.SocketTimeoutException) "Время ожидания истекло. Проверь интернет и повтори." else "Не удалось подключиться к Gemini. Проверь интернет и повтори.")
+
+        val answer = answerBuilder.toString().trim()
+        if (answer.isBlank()) GeminiResult(error = "Gemini вернул пустой ответ. Попробуй ещё раз.")
+        else GeminiResult(text = answer)
+    } catch (_: SocketTimeoutException) {
+        GeminiResult(error = "Gemini долго не отвечает. Проверь интернет и повтори.")
+    } catch (_: UnknownHostException) {
+        GeminiResult(error = "Нет подключения к интернету. Проверь сеть и повтори.")
+    } catch (_: java.io.IOException) {
+        GeminiResult(error = "Сетевая ошибка. Проверь интернет и повтори.")
+    } catch (_: Exception) {
+        GeminiResult(error = "Не удалось обработать ответ Gemini. Попробуй ещё раз.")
     } finally {
-        conn?.disconnect()
+        connection?.disconnect()
     }
 }
 
-private fun loadBitmap(urlStr: String): Bitmap? {
-    var conn: HttpURLConnection? = null
+private fun loadBitmap(urlString: String): Bitmap? {
+    var connection: HttpURLConnection? = null
     return try {
-        conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 20000
-            readTimeout = 120000
+        connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 60_000
             instanceFollowRedirects = true
             setRequestProperty("User-Agent", "DmitryAI/1.0")
         }
-        conn.inputStream.use { BitmapFactory.decodeStream(it) }
+        if (connection.responseCode !in 200..299) return null
+        connection.inputStream.use { BitmapFactory.decodeStream(it) }
     } catch (_: Exception) {
         null
     } finally {
-        conn?.disconnect()
+        connection?.disconnect()
     }
 }
