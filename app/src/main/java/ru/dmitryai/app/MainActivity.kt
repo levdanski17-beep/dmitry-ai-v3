@@ -1,6 +1,8 @@
 package ru.dmitryai.app
 
 import android.content.Context
+import android.Manifest
+import android.content.pm.PackageManager
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -21,6 +23,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.Send
@@ -40,6 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -107,6 +112,43 @@ fun App() {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val ttsRef = remember { mutableStateOf<TextToSpeech?>(null) }
+
+    var callController by remember { mutableStateOf<VoiceCallController?>(null) }
+    var callActive by remember { mutableStateOf(false) }
+    var callStatus by remember { mutableStateOf("Подготовка…") }
+    var callError by remember { mutableStateOf<String?>(null) }
+
+    fun startCallController() {
+        if (apiKey.isBlank()) {
+            apiError = "Добавь API-ключ Google AI Studio в настройках."
+            return
+        }
+        callError = null
+        callActive = true
+        val controller = VoiceCallController(
+            context = context,
+            apiKey = { apiKey },
+            model = { model },
+            allowProfanity = { allowProfanity },
+            onStatus = { callStatus = it },
+            onError = { callError = it },
+            onUserText = { messages.add(ChatMessage(true, it)) },
+            onAssistantText = { messages.add(ChatMessage(false, it)) },
+            onFinished = {
+                callActive = false
+                callController = null
+            }
+        )
+        callController = controller
+        controller.start()
+    }
+
+    val microphonePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) startCallController()
+        else callError = "Для звонка необходимо разрешение на микрофон."
+    }
 
     DisposableEffect(Unit) {
         var engine: TextToSpeech? = null
@@ -305,6 +347,22 @@ fun App() {
                         IconButton(onClick = { showImageDialog = true }, enabled = !sending, modifier = Modifier.size(40.dp)) {
                             Icon(Icons.Filled.Photo, contentDescription = "Прикрепить изображение", tint = Color(0xFFCBD5E1))
                         }
+
+                        IconButton(
+                            onClick = {
+                                if (android.os.Build.VERSION.SDK_INT >= 23 &&
+                                    context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                } else {
+                                    startCallController()
+                                }
+                            },
+                            enabled = !sending && !callActive,
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(Icons.Filled.Call, contentDescription = "Позвонить", tint = Color(0xFF22C55E))
+                        }
                         IconButton(
                             onClick = {
                                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -362,6 +420,31 @@ fun App() {
             verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
             items(messages) { message -> MessageBubble(message) }
+        }
+    }
+
+
+    if (callActive) {
+        Dialog(onDismissRequest = { }) {
+            Surface(color = Panel, shape = RoundedCornerShape(22.dp), tonalElevation = 8.dp) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Text("Дмитрий AI", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                    Text(callStatus, color = Color(0xFF93C5FD), fontSize = 15.sp)
+                    callError?.let { Text(it, color = Color(0xFFFFB4AB), fontSize = 13.sp) }
+                    Button(
+                        onClick = { callController?.stop() },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB91C1C))
+                    ) {
+                        Icon(Icons.Filled.CallEnd, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Завершить")
+                    }
+                }
+            }
         }
     }
 
