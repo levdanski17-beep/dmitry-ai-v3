@@ -460,7 +460,7 @@ private fun askGemini(apiKey: String, model: String, allowProfanity: Boolean, hi
             )
         }
         val systemPrompt = if (allowProfanity) {
-            "$SYSTEM_PROMPT Владeлец разрешает общаться с ним неформально, с матом и крепкими выражениями, как близкий друг. Это дружеский стиль с владельцем, а не травля других людей."
+            "$SYSTEM_PROMPT Владелец разрешает общаться с ним неформально, с матом и крепкими выражениями, как близкий друг. Это дружеский стиль с владельцем, а не травля других людей."
         } else {
             SYSTEM_PROMPT
         }
