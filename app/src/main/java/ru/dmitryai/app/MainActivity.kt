@@ -56,13 +56,19 @@ import java.net.URLEncoder
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.Locale
+import android.util.Base64
+import android.util.Log
+import java.io.ByteArrayOutputStream
+import java.util.Calendar
 
 private val AppBackground = Color(0xFF0B1220)
 private val Panel = Color(0xFF111C2E)
 private val Field = Color(0xFF1E293B)
 private val Border = Color(0xFF475569)
 private val MainText = Color(0xFFEAF0FF)
-private const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
+private const val DEFAULT_MODEL = "gemini-2.5-flash"
+private const val IMAGE_MODEL = "gemini-2.5-flash-image"
+private const val DAILY_IMAGE_LIMIT = 75
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -89,8 +95,8 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-data class ChatMessage(val fromUser: Boolean, val text: String, val image: Bitmap? = null)
-data class GeminiResult(val text: String = "", val error: String? = null)
+data class ChatMessage(val fromUser: Boolean, val text: String, val image: Bitmap? = null, val thoughts: String = "")
+data class GeminiResult(val text: String = "", val error: String? = null, val thoughts: String = "", val grounding: String = "")
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -109,6 +115,7 @@ fun App() {
     var lastFailedPrompt by remember { mutableStateOf<String?>(null) }
     var showImageDialog by remember { mutableStateOf(false) }
     var imagePrompt by remember { mutableStateOf("") }
+    var selectedPhoto by remember { mutableStateOf<Bitmap?>(null) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val ttsRef = remember { mutableStateOf<TextToSpeech?>(null) }
@@ -168,6 +175,10 @@ fun App() {
         }
     }
 
+    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) try { context.contentResolver.openInputStream(uri)?.use { selectedPhoto = BitmapFactory.decodeStream(it) } } catch (e: Exception) { apiError = "Не удалось открыть фото: ${e.message}" }
+    }
+
     val speechLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { input = it }
     }
@@ -211,7 +222,7 @@ fun App() {
             if (result.error != null) {
                 apiError = result.error
             } else {
-                messages.add(ChatMessage(false, result.text))
+                messages.add(ChatMessage(false, result.text + if (result.grounding.isNotBlank()) "\n\nИсточники поиска:\n${result.grounding}" else "", thoughts = result.thoughts))
                 lastFailedPrompt = null
                 if (ttsEnabled) ttsRef.value?.speak(result.text, TextToSpeech.QUEUE_FLUSH, null, "dmitry")
             }
@@ -224,12 +235,26 @@ fun App() {
         messages.add(ChatMessage(true, "Нарисуй: $cleanPrompt"))
         sending = true
         scope.launch {
-            val imageUrl = "https://image.pollinations.ai/prompt/" +
-                URLEncoder.encode(cleanPrompt, "UTF-8") +
-                "?width=1024&height=1024&nologo=true&seed=" + System.currentTimeMillis()
-            val bitmap = withContext(Dispatchers.IO) { loadBitmap(imageUrl) }
-            if (bitmap != null) messages.add(ChatMessage(false, "", bitmap))
-            else messages.add(ChatMessage(false, "Не получилось загрузить картинку. Проверь интернет и попробуй ещё раз."))
+            val today = Calendar.getInstance().get(Calendar.DAY_OF_YEAR)
+            val savedDay = prefs.getInt("image_day", -1)
+            var used = if (savedDay == today) prefs.getInt("image_count", 0) else 0
+            if (used >= DAILY_IMAGE_LIMIT) {
+                messages.add(ChatMessage(false, "Достигнут бесплатный дневной лимит ($DAILY_IMAGE_LIMIT изображений)."))
+                sending = false
+                return@launch
+            }
+            val generated = withContext(Dispatchers.IO) { generateGeminiImage(apiKey, cleanPrompt, selectedPhoto) }
+            val bitmap = generated.bitmap ?: withContext(Dispatchers.IO) {
+                val url = "https://image.pollinations.ai/prompt/" + URLEncoder.encode(generated.fallbackPrompt, "UTF-8") +
+                    "?width=1024&height=1024&nologo=true&seed=" + System.currentTimeMillis()
+                loadBitmap(url)
+            }
+            if (bitmap != null) {
+                used++
+                prefs.edit().putInt("image_day", today).putInt("image_count", used).apply()
+                messages.add(ChatMessage(false, (if (generated.usedFallback) "Использован бесплатный резервный генератор.\n" else "") + (generated.notice ?: ""), bitmap))
+            } else messages.add(ChatMessage(false, generated.notice ?: "Генератор изображения не вернул картинку."))
+            selectedPhoto = null
             sending = false
         }
     }
@@ -451,16 +476,17 @@ fun App() {
     if (showImageDialog) {
         AlertDialog(
             onDismissRequest = { showImageDialog = false },
-            title = { Text("Что нарисовать?", fontSize = 16.sp) },
+            title = { Text(if (selectedPhoto == null) "Что нарисовать?" else "Изменить фото", fontSize = 16.sp) },
             text = {
                 OutlinedTextField(
                     value = imagePrompt,
                     onValueChange = { imagePrompt = it },
-                    placeholder = { Text("Опиши картинку…") },
+                    placeholder = { Text("Опиши картинку или изменения фона…") },
                     textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp, fontFamily = FontFamily.Default)
                 )
             },
             confirmButton = {
+                TextButton(onClick = { photoPicker.launch("image/*") }) { Text("Выбрать фото") }
                 TextButton(onClick = {
                     val prompt = imagePrompt
                     showImageDialog = false
@@ -498,6 +524,11 @@ fun MessageBubble(msg: ChatMessage) {
                     fontFamily = FontFamily.Default,
                     fontWeight = FontWeight.Normal
                 )
+            }
+            if (msg.thoughts.isNotBlank()) {
+                var expanded by remember(msg.thoughts) { mutableStateOf(false) }
+                TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Скрыть размышления" else "Размышления") }
+                if (expanded) Text(msg.thoughts, color = Color(0xFFB7C5DC), fontSize = 12.sp, lineHeight = 17.sp)
             }
             msg.image?.let { bitmap ->
                 Spacer(Modifier.height(6.dp))
@@ -612,148 +643,49 @@ fun SettingsScreen(
 private const val SYSTEM_PROMPT =
     "Ты Дмитрий AI — дружелюбный и полезный личный помощник. Отвечай на русском языке, по делу, ясно и кратко. Если пользователь спрашивает о свежих событиях, ценах, погоде или фактах, используй Google Search и опирайся на найденные источники. Не выдумывай ссылки и факты."
 
-fun askGemini(
-    apiKey: String,
-    model: String,
-    allowProfanity: Boolean,
-    history: List<ChatMessage>
-): GeminiResult {
-    if (apiKey.isBlank()) {
-        return GeminiResult(error = "Добавь API-ключ Google AI Studio в настройках.")
-    }
-
+fun askGemini(apiKey: String, model: String, allowProfanity: Boolean, history: List<ChatMessage>): GeminiResult {
+    if (apiKey.isBlank()) return GeminiResult(error = "Добавь API-ключ Google AI Studio в настройках.")
     var connection: HttpURLConnection? = null
     return try {
-        // Для Gemini Developer API нужен ID модели без префикса "models/".
-        val modelId = model.trim()
-            .removePrefix("models/")
-            .ifBlank { DEFAULT_MODEL }
-
-        val endpoint =
-            "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent?key=" +
-                URLEncoder.encode(apiKey.trim(), "UTF-8")
-
-        connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 15_000
-            readTimeout = 60_000
-            doInput = true
-            doOutput = true
-            useCaches = false
-            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            setRequestProperty("Accept", "application/json")
-        }
-
-        // Каждый элемент contents содержит только role и parts.text.
-        // Последний элемент истории должен быть сообщением пользователя.
+        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" + URLEncoder.encode(apiKey.trim(), "UTF-8")
+        connection = (URL(endpoint).openConnection() as HttpURLConnection).apply { requestMethod = "POST"; connectTimeout = 15000; readTimeout = 60000; doInput = true; doOutput = true; useCaches = false; setRequestProperty("Content-Type", "application/json; charset=UTF-8"); setRequestProperty("Accept", "application/json") }
         val contents = JSONArray()
-        history.takeLast(30).forEach { message ->
-            if (message.text.isNotBlank()) {
-                contents.put(
-                    JSONObject()
-                        .put("role", if (message.fromUser) "user" else "model")
-                        .put(
-                            "parts",
-                            JSONArray().put(
-                                JSONObject().put("text", message.text)
-                            )
-                        )
-                )
-            }
-        }
-
-        // Gemini GenerateContent использует camelCase: systemInstruction.
-        val systemText = if (allowProfanity) {
-            "$SYSTEM_PROMPT Владелец разрешает общаться с ним неформально, с матом и крепкими выражениями, как близкий друг. Это дружеский стиль с владельцем, а не травля других людей."
-        } else {
-            SYSTEM_PROMPT
-        }
-
-        val requestBody = JSONObject()
-            .put(
-                "systemInstruction",
-                JSONObject().put(
-                    "parts",
-                    JSONArray().put(JSONObject().put("text", systemText))
-                )
-            )
-            .put("contents", contents)
-            .put(
-                "generationConfig",
-                JSONObject().put("maxOutputTokens", 2048)
-            )
-
-        // Сериализация выполняется JSONObject; длина задаётся в UTF-8 байтах.
-        val requestBytes = requestBody.toString().toByteArray(Charsets.UTF_8)
-        connection.setFixedLengthStreamingMode(requestBytes.size)
-
-        connection.outputStream.use { output ->
-            output.write(requestBytes)
-            output.flush()
-        }
-
+        history.takeLast(30).forEach { m -> if (m.text.isNotBlank()) contents.put(JSONObject().put("role", if (m.fromUser) "user" else "model").put("parts", JSONArray().put(JSONObject().put("text", m.text)))) }
+        val systemText = SYSTEM_PROMPT + if (allowProfanity) " Владелец разрешает дружеский неформальный стиль и мат." else ""
+        val body = JSONObject().put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemText)))).put("contents", contents).put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject()))).put("generationConfig", JSONObject().put("maxOutputTokens", 4096).put("thinkingConfig", JSONObject().put("includeThoughts", true).put("thinkingBudget", 1024)))
+        val bytes = body.toString().toByteArray(Charsets.UTF_8); connection.setFixedLengthStreamingMode(bytes.size); connection.outputStream.use { it.write(bytes) }
         val status = connection.responseCode
-        val responseText = (
-            if (status in 200..299) connection.inputStream else connection.errorStream
-        )?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-
-        if (status !in 200..299) {
-            // Показываем текст ошибки API: он помогает отличить неверный ключ,
-            // недоступную модель и ошибку в структуре JSON.
-            val apiMessage = try {
-                JSONObject(responseText)
-                    .optJSONObject("error")
-                    ?.optString("message")
-                    .orEmpty()
-            } catch (_: Exception) {
-                ""
-            }
-
-            val message = when (status) {
-                400 -> "Gemini отклонил запрос (400): " +
-                    apiMessage.ifBlank { "проверь параметры и историю сообщений." }
-                401 -> "Неверный API-ключ Gemini (401). Проверь ключ Google AI Studio."
-                403 -> "Нет доступа к Gemini (403). Проверь API-ключ и доступ к API."
-                404 -> "Модель '$modelId' не найдена или недоступна (404)."
-                429 -> "Лимит запросов исчерпан (429). Подожди немного и повтори."
-                in 500..599 -> "Сервис Gemini временно недоступен (HTTP $status). Попробуй позже."
-                else -> "Gemini вернул ошибку (HTTP $status): " +
-                    apiMessage.ifBlank { "подробности не предоставлены." }
-            }
-            return GeminiResult(error = message)
-        }
-
-        val json = JSONObject(responseText)
-        val candidate = json.optJSONArray("candidates")?.optJSONObject(0)
-        val parts = candidate?.optJSONObject("content")?.optJSONArray("parts")
-        val answerBuilder = StringBuilder()
-
-        if (parts != null) {
-            for (index in 0 until parts.length()) {
-                val partText = parts.optJSONObject(index)?.optString("text").orEmpty()
-                if (partText.isNotBlank()) answerBuilder.append(partText)
-            }
-        }
-
-        val answer = answerBuilder.toString().trim()
-        if (answer.isBlank()) {
-            GeminiResult(error = "Gemini вернул пустой ответ. Попробуй ещё раз.")
-        } else {
-            GeminiResult(text = answer)
-        }
-    } catch (_: SocketTimeoutException) {
-        GeminiResult(error = "Gemini долго не отвечает. Проверь интернет и повтори.")
-    } catch (_: UnknownHostException) {
-        GeminiResult(error = "Нет подключения к интернету. Проверь сеть и повтори.")
-    } catch (e: java.io.IOException) {
-        GeminiResult(error = "Сетевая ошибка: ${e.message ?: "проверь интернет и повтори."}")
-    } catch (e: Exception) {
-        GeminiResult(error = "Не удалось обработать ответ Gemini: ${e.message ?: "неизвестная ошибка."}")
-    } finally {
-        connection?.disconnect()
-    }
+        val response = (if (status in 200..299) connection.inputStream else connection.errorStream)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        if (status !in 200..299) { Log.e("DmitryAI", "Gemini HTTP $status: $response"); val msg = try { JSONObject(response).optJSONObject("error")?.optString("message").orEmpty() } catch (_: Exception) { response }; return GeminiResult(error = "Gemini HTTP $status: ${msg.take(900)}") }
+        val json = JSONObject(response); val candidate = json.optJSONArray("candidates")?.optJSONObject(0); val parts = candidate?.optJSONObject("content")?.optJSONArray("parts")
+        val answer = StringBuilder(); val thoughts = StringBuilder()
+        if (parts != null) for (i in 0 until parts.length()) { val p = parts.optJSONObject(i) ?: continue; val t = p.optString("text"); if (t.isNotBlank()) if (p.optBoolean("thought", false)) thoughts.append(t).append("\n") else answer.append(t) }
+        val grounding = StringBuilder(); val chunks = candidate?.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks")
+        if (chunks != null) for (i in 0 until chunks.length()) { val web = chunks.optJSONObject(i)?.optJSONObject("web") ?: continue; val uri = web.optString("uri"); if (uri.isNotBlank()) grounding.append("• ").append(web.optString("title").ifBlank { uri }).append(": ").append(uri).append("\n") }
+        GeminiResult(answer.toString().trim().ifBlank { "Ответ не содержит текстовой части." }, thoughts = thoughts.toString().trim(), grounding = grounding.toString().trim())
+    } catch (e: Exception) { Log.e("DmitryAI", "Gemini request failed", e); GeminiResult(error = "Ошибка Gemini: ${e.javaClass.simpleName}: ${e.message ?: "без текста"}") } finally { connection?.disconnect() }
 }
 
+private data class ImageGenerationResult(val bitmap: Bitmap? = null, val usedFallback: Boolean = false, val fallbackPrompt: String = "", val notice: String? = null)
+
+private fun generateGeminiImage(apiKey: String, prompt: String, photo: Bitmap?): ImageGenerationResult {
+    val fallback = if (photo != null) "Photorealistic edited portrait based on the uploaded photo: $prompt. Preserve the person's general appearance and requested scene." else prompt
+    if (apiKey.isBlank()) return ImageGenerationResult(usedFallback = true, fallbackPrompt = fallback, notice = "Gemini недоступен без API-ключа.")
+    var connection: HttpURLConnection? = null
+    return try {
+        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent?key=" + URLEncoder.encode(apiKey.trim(), "UTF-8")
+        connection = (URL(endpoint).openConnection() as HttpURLConnection).apply { requestMethod = "POST"; connectTimeout = 15000; readTimeout = 90000; doInput = true; doOutput = true; setRequestProperty("Content-Type", "application/json; charset=UTF-8") }
+        val parts = JSONArray().put(JSONObject().put("text", prompt))
+        if (photo != null) { val out = ByteArrayOutputStream(); photo.compress(Bitmap.CompressFormat.JPEG, 88, out); parts.put(JSONObject().put("inline_data", JSONObject().put("mime_type", "image/jpeg").put("data", Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)))) }
+        val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts))).put("generationConfig", JSONObject().put("responseModalities", JSONArray().put("TEXT").put("IMAGE")))
+        val bytes = body.toString().toByteArray(Charsets.UTF_8); connection.setFixedLengthStreamingMode(bytes.size); connection.outputStream.use { it.write(bytes) }
+        val status = connection.responseCode; val response = (if (status in 200..299) connection.inputStream else connection.errorStream)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        if (status !in 200..299) { Log.e("DmitryAI", "Image Gemini HTTP $status: $response"); return ImageGenerationResult(usedFallback = true, fallbackPrompt = fallback, notice = "Gemini image HTTP $status; использован резервный генератор.") }
+        val responseParts = JSONObject(response).optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")
+        if (responseParts != null) for (i in 0 until responseParts.length()) { val p = responseParts.optJSONObject(i); val inline = p?.optJSONObject("inlineData") ?: p?.optJSONObject("inline_data"); val encoded = inline?.optString("data").orEmpty(); if (encoded.isNotBlank()) { val data = Base64.decode(encoded, Base64.DEFAULT); return ImageGenerationResult(bitmap = BitmapFactory.decodeByteArray(data, 0, data.size)) } }
+        ImageGenerationResult(usedFallback = true, fallbackPrompt = fallback, notice = "Gemini не вернул изображение; использован резервный генератор.")
+    } catch (e: Exception) { Log.e("DmitryAI", "Image generation failed", e); ImageGenerationResult(usedFallback = true, fallbackPrompt = fallback, notice = "Ошибка Gemini image: ${e.message}; использован резервный генератор.") } finally { connection?.disconnect() }
+}
 private fun loadBitmap(urlString: String): Bitmap? {
     var connection: HttpURLConnection? = null
     return try {
