@@ -238,7 +238,7 @@ fun App() {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Image(
-                            painter = painterResource(R.drawable.ic_launcher_photo),
+                            painter = painterResource(R.drawable.profile_photo),
                             contentDescription = null,
                             modifier = Modifier.size(34.dp).clip(CircleShape),
                             contentScale = ContentScale.Crop
