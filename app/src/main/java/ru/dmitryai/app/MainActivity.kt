@@ -90,7 +90,7 @@ class MainActivity : ComponentActivity() {
 }
 
 data class ChatMessage(val fromUser: Boolean, val text: String, val image: Bitmap? = null)
-private data class GeminiResult(val text: String = "", val error: String? = null)
+data class GeminiResult(val text: String = "", val error: String? = null)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -612,7 +612,7 @@ fun SettingsScreen(
 private const val SYSTEM_PROMPT =
     "Ты Дмитрий AI — дружелюбный и полезный личный помощник. Отвечай на русском языке, по делу, ясно и кратко. Если пользователь спрашивает о свежих событиях, ценах, погоде или фактах, используй Google Search и опирайся на найденные источники. Не выдумывай ссылки и факты."
 
-private fun askGemini(
+fun askGemini(
     apiKey: String,
     model: String,
     allowProfanity: Boolean,
