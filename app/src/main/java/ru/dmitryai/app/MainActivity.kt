@@ -98,7 +98,7 @@ fun App() {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("dmitry", Context.MODE_PRIVATE) }
     var apiKey by remember { mutableStateOf(prefs.getString("gemini_key", "") ?: "") }
-    var model by remember { mutableStateOf(prefs.getString("gemini_model", DEFAULT_MODEL) ?: DEFAULT_MODEL) }
+    var model by remember { mutableStateOf(DEFAULT_MODEL) }
     var ttsEnabled by remember { mutableStateOf(prefs.getBoolean("tts_enabled", true)) }
     var allowProfanity by remember { mutableStateOf(prefs.getBoolean("allow_profanity", false)) }
     var showSettings by remember { mutableStateOf(false) }
@@ -618,14 +618,20 @@ fun askGemini(
     allowProfanity: Boolean,
     history: List<ChatMessage>
 ): GeminiResult {
-    if (apiKey.isBlank()) return GeminiResult(error = "Добавь API-ключ Google AI Studio в настройках.")
+    if (apiKey.isBlank()) {
+        return GeminiResult(error = "Добавь API-ключ Google AI Studio в настройках.")
+    }
 
     var connection: HttpURLConnection? = null
     return try {
-        // Gemini REST ожидает ID без префикса "models/" в URL.
-        val modelId = model.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }
-        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent?key=" +
-            URLEncoder.encode(apiKey.trim(), "UTF-8")
+        // Для Gemini Developer API нужен ID модели без префикса "models/".
+        val modelId = model.trim()
+            .removePrefix("models/")
+            .ifBlank { DEFAULT_MODEL }
+
+        val endpoint =
+            "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent?key=" +
+                URLEncoder.encode(apiKey.trim(), "UTF-8")
 
         connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -634,55 +640,85 @@ fun askGemini(
             doInput = true
             doOutput = true
             useCaches = false
-            // Фиксированная длина ниже исключает Transfer-Encoding: chunked.
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             setRequestProperty("Accept", "application/json")
         }
 
+        // Каждый элемент contents содержит только role и parts.text.
+        // Последний элемент истории должен быть сообщением пользователя.
         val contents = JSONArray()
         history.takeLast(30).forEach { message ->
-            // Изображения из локального UI не передаются в историю Gemini в этой версии.
             if (message.text.isNotBlank()) {
                 contents.put(
                     JSONObject()
                         .put("role", if (message.fromUser) "user" else "model")
-                        .put("parts", JSONArray().put(JSONObject().put("text", message.text)))
+                        .put(
+                            "parts",
+                            JSONArray().put(
+                                JSONObject().put("text", message.text)
+                            )
+                        )
                 )
             }
         }
 
+        // Gemini GenerateContent использует camelCase: systemInstruction.
         val systemText = if (allowProfanity) {
             "$SYSTEM_PROMPT Владелец разрешает общаться с ним неформально, с матом и крепкими выражениями, как близкий друг. Это дружеский стиль с владельцем, а не травля других людей."
-        } else SYSTEM_PROMPT
+        } else {
+            SYSTEM_PROMPT
+        }
 
         val requestBody = JSONObject()
-            .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemText))))
+            .put(
+                "systemInstruction",
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(JSONObject().put("text", systemText))
+                )
+            )
             .put("contents", contents)
-            .put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
-            .put("generationConfig", JSONObject().put("temperature", 0.7).put("maxOutputTokens", 2048))
+            .put(
+                "generationConfig",
+                JSONObject().put("maxOutputTokens", 2048)
+            )
 
-        // HTTP 411 fix: Content-Length равен точному числу UTF-8 байтов тела.
-        // HttpURLConnection отправляет этот размер и не использует chunked encoding.
+        // Сериализация выполняется JSONObject; длина задаётся в UTF-8 байтах.
         val requestBytes = requestBody.toString().toByteArray(Charsets.UTF_8)
         connection.setFixedLengthStreamingMode(requestBytes.size)
+
         connection.outputStream.use { output ->
             output.write(requestBytes)
             output.flush()
         }
 
         val status = connection.responseCode
-        val responseStream = if (status in 200..299) connection.inputStream else connection.errorStream
-        val responseText = responseStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        val responseText = (
+            if (status in 200..299) connection.inputStream else connection.errorStream
+        )?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
 
         if (status !in 200..299) {
+            // Показываем текст ошибки API: он помогает отличить неверный ключ,
+            // недоступную модель и ошибку в структуре JSON.
+            val apiMessage = try {
+                JSONObject(responseText)
+                    .optJSONObject("error")
+                    ?.optString("message")
+                    .orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
+
             val message = when (status) {
-                400 -> "Google не принял запрос. Проверь модель и параметры."
-                411 -> "Ошибка запроса (411). Проверьте настройки подключения"
-                403 -> "Нет доступа к Gemini. Проверь API-ключ и доступ к API."
-                404 -> "Модель не найдена или недоступна этому проекту. Проверь ID модели в настройках."
-                429 -> "Лимит запросов исчерпан. Подожди немного и повтори."
-                in 500..599 -> "Сервис Gemini временно недоступен. Попробуй позже."
-                else -> "Gemini вернул ошибку (HTTP $status)."
+                400 -> "Gemini отклонил запрос (400): " +
+                    apiMessage.ifBlank { "проверь параметры и историю сообщений." }
+                401 -> "Неверный API-ключ Gemini (401). Проверь ключ Google AI Studio."
+                403 -> "Нет доступа к Gemini (403). Проверь API-ключ и доступ к API."
+                404 -> "Модель '$modelId' не найдена или недоступна (404)."
+                429 -> "Лимит запросов исчерпан (429). Подожди немного и повтори."
+                in 500..599 -> "Сервис Gemini временно недоступен (HTTP $status). Попробуй позже."
+                else -> "Gemini вернул ошибку (HTTP $status): " +
+                    apiMessage.ifBlank { "подробности не предоставлены." }
             }
             return GeminiResult(error = message)
         }
@@ -691,38 +727,28 @@ fun askGemini(
         val candidate = json.optJSONArray("candidates")?.optJSONObject(0)
         val parts = candidate?.optJSONObject("content")?.optJSONArray("parts")
         val answerBuilder = StringBuilder()
+
         if (parts != null) {
             for (index in 0 until parts.length()) {
-                val part = parts.optJSONObject(index)
-                val partText = part?.optString("text").orEmpty()
+                val partText = parts.optJSONObject(index)?.optString("text").orEmpty()
                 if (partText.isNotBlank()) answerBuilder.append(partText)
             }
         }
 
-        val groundingChunks = candidate?.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks")
-        if (groundingChunks != null && groundingChunks.length() > 0) {
-            val sourceLinks = linkedSetOf<String>()
-            for (index in 0 until groundingChunks.length()) {
-                val uri = groundingChunks.optJSONObject(index)?.optJSONObject("web")?.optString("uri").orEmpty()
-                if (uri.startsWith("https://") || uri.startsWith("http://")) sourceLinks.add(uri)
-            }
-            if (sourceLinks.isNotEmpty()) {
-                answerBuilder.append("\n\nИсточники:\n")
-                sourceLinks.take(5).forEach { answerBuilder.append("• ").append(it).append('\n') }
-            }
-        }
-
         val answer = answerBuilder.toString().trim()
-        if (answer.isBlank()) GeminiResult(error = "Gemini вернул пустой ответ. Попробуй ещё раз.")
-        else GeminiResult(text = answer)
+        if (answer.isBlank()) {
+            GeminiResult(error = "Gemini вернул пустой ответ. Попробуй ещё раз.")
+        } else {
+            GeminiResult(text = answer)
+        }
     } catch (_: SocketTimeoutException) {
         GeminiResult(error = "Gemini долго не отвечает. Проверь интернет и повтори.")
     } catch (_: UnknownHostException) {
         GeminiResult(error = "Нет подключения к интернету. Проверь сеть и повтори.")
-    } catch (_: java.io.IOException) {
-        GeminiResult(error = "Сетевая ошибка. Проверь интернет и повтори.")
-    } catch (_: Exception) {
-        GeminiResult(error = "Не удалось обработать ответ Gemini. Попробуй ещё раз.")
+    } catch (e: java.io.IOException) {
+        GeminiResult(error = "Сетевая ошибка: ${e.message ?: "проверь интернет и повтори."}")
+    } catch (e: Exception) {
+        GeminiResult(error = "Не удалось обработать ответ Gemini: ${e.message ?: "неизвестная ошибка."}")
     } finally {
         connection?.disconnect()
     }
