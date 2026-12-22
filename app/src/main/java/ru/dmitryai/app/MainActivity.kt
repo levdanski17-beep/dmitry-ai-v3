@@ -131,7 +131,7 @@ fun App() {
             model = { model },
             allowProfanity = { allowProfanity },
             onStatus = { callStatus = it },
-            onError = { callError = it },
+            onError = { callError = it; apiError = it },
             onUserText = { messages.add(ChatMessage(true, it)) },
             onAssistantText = { messages.add(ChatMessage(false, it)) },
             onFinished = {
