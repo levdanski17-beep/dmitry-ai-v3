@@ -77,13 +77,15 @@ fun App() {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("dmitry", Context.MODE_PRIVATE) }
     var apiKey by remember { mutableStateOf(prefs.getString("gemini_key", "") ?: "") }
-    var model by remember { mutableStateOf(prefs.getString("gemini_model", "gemini-2.5-flash") ?: "gemini-2.5-flash") }
+    var model by remember { mutableStateOf(prefs.getString("gemini_model", "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite") }
     var ttsEnabled by remember { mutableStateOf(prefs.getBoolean("tts_enabled", true)) }
     var allowProfanity by remember { mutableStateOf(prefs.getBoolean("allow_profanity", false)) }
     var showSettings by remember { mutableStateOf(false) }
     val messages = remember { mutableStateListOf<ChatMessage>() }
     var input by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
+    var apiError by remember { mutableStateOf<String?>(null) }
+    var lastFailedPrompt by remember { mutableStateOf<String?>(null) }
     var showImageDialog by remember { mutableStateOf(false) }
     var imagePrompt by remember { mutableStateOf("") }
 
@@ -132,13 +134,19 @@ fun App() {
         if (trimmed.isEmpty() || sending) return
         messages.add(ChatMessage(true, trimmed))
         input = ""
+        apiError = null
+        lastFailedPrompt = trimmed
         sending = true
         scope.launch {
-            val answer = withContext(Dispatchers.IO) { askGemini(apiKey, model, allowProfanity, messages.toList()) }
-            messages.add(ChatMessage(false, answer))
+            val result = withContext(Dispatchers.IO) { askGemini(apiKey, model, allowProfanity, messages.toList()) }
             sending = false
-            if (ttsEnabled) {
-                ttsRef.value?.speak(answer, TextToSpeech.QUEUE_FLUSH, null, "dmitry")
+            if (result.error != null) {
+                apiError = result.error
+            } else {
+                val answer = result.text
+                messages.add(ChatMessage(false, answer))
+                lastFailedPrompt = null
+                if (ttsEnabled) ttsRef.value?.speak(answer, TextToSpeech.QUEUE_FLUSH, null, "dmitry")
             }
         }
     }
@@ -195,7 +203,7 @@ fun App() {
         topBar = {
             TopAppBar(
                 title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Color(0xFF1E293B)).padding(horizontal = 4.dp, vertical = 3.dp)) {
                         Image(
                             painter = painterResource(R.drawable.ic_launcher_photo),
                             contentDescription = null,
@@ -225,8 +233,16 @@ fun App() {
             )
         },
         bottomBar = {
-            Surface(color = Color(0xFF0B1220)) {
-                Column(modifier = Modifier.fillMaxWidth().padding(8.dp)) {
+            Surface(color = Color(0xFF111C2E), modifier = Modifier.navigationBarsPadding().imePadding(), tonalElevation = 6.dp) {
+                Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) {
+                    if (apiError != null) {
+                        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Color(0xFF4A2025)).padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(apiError.orEmpty(), color = Color(0xFFFFD6D6), fontSize = 12.sp, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { apiError = null; lastFailedPrompt?.let { send(it) } }) { Text("Повторить", color = Color.White) }
+                            IconButton(onClick = { apiError = null }, modifier = Modifier.size(44.dp)) { Text("×", color = Color.White, fontSize = 22.sp) }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                    }
                     if (sending) {
                         LinearProgressIndicator(
                             modifier = Modifier.fillMaxWidth().height(2.dp),
@@ -236,7 +252,7 @@ fun App() {
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = { showImageDialog = true }, enabled = !sending) {
-                            Icon(Icons.Filled.Photo, contentDescription = "Картинка", tint = Color(0xFF7FA7FF))
+                            Icon(Icons.Filled.Photo, contentDescription = "Картинка", tint = Color.White)
                         }
                         IconButton(
                             onClick = {
@@ -249,18 +265,20 @@ fun App() {
                             },
                             enabled = !sending
                         ) {
-                            Icon(Icons.Filled.Mic, contentDescription = "Голос", tint = Color(0xFF7FA7FF))
+                            Icon(Icons.Filled.Mic, contentDescription = "Голос", tint = Color.White)
                         }
                         OutlinedTextField(
                             value = input,
                             onValueChange = { input = it },
                             modifier = Modifier.weight(1f),
-                            placeholder = { Text("Напиши сообщение…", color = Color(0xFF6B7A99)) },
+                            placeholder = { Text("Напиши сообщение…", color = Color(0xFFCBD5E1)) },
                             maxLines = 4,
                             shape = RoundedCornerShape(20.dp),
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = Color(0xFF2F80FF),
-                                unfocusedBorderColor = Color(0xFF2A3750),
+                                focusedBorderColor = Color(0xFF3B82F6),
+                                unfocusedBorderColor = Color(0xFF475569),
+                                unfocusedContainerColor = Color(0xFF1E293B),
+                                focusedContainerColor = Color(0xFF1E293B),
                                 focusedTextColor = Color.White,
                                 unfocusedTextColor = Color.White,
                                 cursorColor = Color(0xFF2F80FF)
@@ -270,7 +288,7 @@ fun App() {
                             Icon(
                                 Icons.Filled.Send,
                                 contentDescription = "Отправить",
-                                tint = if (input.isNotBlank()) Color(0xFF2F80FF) else Color(0xFF3A4559)
+                                tint = if (input.isNotBlank()) Color(0xFF3B82F6) else Color(0xFFCBD5E1)
                             )
                         }
                     }
@@ -435,14 +453,14 @@ fun SettingsScreen(
 private const val SYSTEM_PROMPT =
     "Ты Дмитрий AI — дружелюбный и полезный личный помощник. Отвечай на русском языке, по делу, ясно и кратко. Если пользователь спрашивает о свежих событиях, ценах, погоде или фактах, используй Google Search и опирайся на найденные источники. Никогда не выдумывай ссылки и факты."
 
-private fun askGemini(apiKey: String, model: String, allowProfanity: Boolean, history: List<ChatMessage>): String {
+private data class GeminiResult(val text: String = "", val error: String? = null)\n\nprivate fun askGemini(apiKey: String, model: String, allowProfanity: Boolean, history: List<ChatMessage>): GeminiResult {
     if (apiKey.isBlank()) {
-        return "Сначала добавь бесплатный ключ Google AI Studio в настройках. Получить: aistudio.google.com/apikey"
+        return GeminiResult(error = "Добавь API-ключ Google AI Studio в настройках.")
     }
     var conn: HttpURLConnection? = null
     return try {
-        val safeModel = model.trim().ifBlank { "gemini-2.5-flash" }
-        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$safeModel:generateContent")
+        val safeModel = model.trim().removePrefix("models/").ifBlank { "gemini-3.5-flash-lite" }
+        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$safeModel:generateContent?key=${URLEncoder.encode(apiKey.trim(), "UTF-8")}")
         conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 20000
@@ -480,7 +498,7 @@ private fun askGemini(apiKey: String, model: String, allowProfanity: Boolean, hi
             val detail = try {
                 JSONObject(raw).optJSONObject("error")?.optString("message") ?: raw
             } catch (_: Exception) { raw }
-            return "Ошибка Gemini ($code): ${detail.take(400)}"
+            val friendly = when (code) {\n                400 -> "Запрос не принят. Проверь сообщение или настройки модели."\n                403 -> "Google отклонил ключ или доступ к API. Проверь API-ключ."\n                404 -> "Модель не найдена. Выбери gemini-3.5-flash-lite в настройках."\n                429 -> "Слишком много запросов. Подожди немного и повтори."\n                in 500..599 -> "Сервис Gemini временно недоступен. Попробуй позже."\n                else -> "Не удалось получить ответ от Gemini (код $code)."\n            }\n            return GeminiResult(error = friendly)
         }
 
         val json = JSONObject(raw)
@@ -504,9 +522,9 @@ private fun askGemini(apiKey: String, model: String, allowProfanity: Boolean, hi
                 links.take(5).forEach { sb.append("• ").append(it).append("\n") }
             }
         }
-        sb.toString().trim().ifBlank { "Пустой ответ от Gemini. Попробуй другую модель в настройках." }
+        val answer = sb.toString().trim()\n        if (answer.isBlank()) GeminiResult(error = "Gemini вернул пустой ответ. Попробуй ещё раз.") else GeminiResult(text = answer)
     } catch (e: Exception) {
-        "Ошибка подключения: ${e.localizedMessage ?: "проверь интернет"}"
+        GeminiResult(error = if (e is java.net.SocketTimeoutException) "Время ожидания истекло. Проверь интернет и повтори." else "Не удалось подключиться к Gemini. Проверь интернет и повтори.")
     } finally {
         conn?.disconnect()
     }
