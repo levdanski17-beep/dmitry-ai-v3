@@ -79,6 +79,7 @@ fun App() {
     var apiKey by remember { mutableStateOf(prefs.getString("gemini_key", "") ?: "") }
     var model by remember { mutableStateOf(prefs.getString("gemini_model", "gemini-2.5-flash") ?: "gemini-2.5-flash") }
     var ttsEnabled by remember { mutableStateOf(prefs.getBoolean("tts_enabled", true)) }
+    var allowProfanity by remember { mutableStateOf(prefs.getBoolean("allow_profanity", false)) }
     var showSettings by remember { mutableStateOf(false) }
     val messages = remember { mutableStateListOf<ChatMessage>() }
     var input by remember { mutableStateOf("") }
@@ -133,7 +134,7 @@ fun App() {
         input = ""
         sending = true
         scope.launch {
-            val answer = withContext(Dispatchers.IO) { askGemini(apiKey, model, messages.toList()) }
+            val answer = withContext(Dispatchers.IO) { askGemini(apiKey, model, allowProfanity, messages.toList()) }
             messages.add(ChatMessage(false, answer))
             sending = false
             if (ttsEnabled) {
@@ -163,14 +164,17 @@ fun App() {
             apiKey = apiKey,
             model = model,
             ttsEnabled = ttsEnabled,
+            allowProfanity = allowProfanity,
             onApiKeyChange = { apiKey = it },
             onModelChange = { model = it },
             onTtsChange = { ttsEnabled = it },
+            onAllowProfanityChange = { allowProfanity = it },
             onSave = {
                 prefs.edit()
                     .putString("gemini_key", apiKey)
                     .putString("gemini_model", model)
                     .putBoolean("tts_enabled", ttsEnabled)
+                    .putBoolean("allow_profanity", allowProfanity)
                     .apply()
                 showSettings = false
             },
@@ -346,9 +350,11 @@ fun SettingsScreen(
     apiKey: String,
     model: String,
     ttsEnabled: Boolean,
+    allowProfanity: Boolean,
     onApiKeyChange: (String) -> Unit,
     onModelChange: (String) -> Unit,
     onTtsChange: (Boolean) -> Unit,
+    onAllowProfanityChange: (Boolean) -> Unit,
     onSave: () -> Unit,
     onTestVoice: () -> Unit,
     onClearHistory: () -> Unit,
@@ -411,6 +417,12 @@ fun SettingsScreen(
             }
 
             Spacer(Modifier.height(16.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Разрешить мат", color = Color.White, modifier = Modifier.weight(1f))
+                Switch(checked = allowProfanity, onCheckedChange = onAllowProfanityChange)
+            }
+
+            Spacer(Modifier.height(16.dp))
             Button(onClick = onSave, modifier = Modifier.fillMaxWidth()) { Text("Сохранить") }
             Spacer(Modifier.height(8.dp))
             OutlinedButton(onClick = onTestVoice, modifier = Modifier.fillMaxWidth()) { Text("Проверить голос") }
@@ -423,7 +435,7 @@ fun SettingsScreen(
 private const val SYSTEM_PROMPT =
     "Ты Дмитрий AI — дружелюбный и полезный личный помощник. Отвечай на русском языке, по делу, ясно и кратко. Если пользователь спрашивает о свежих событиях, ценах, погоде или фактах, используй Google Search и опирайся на найденные источники. Никогда не выдумывай ссылки и факты."
 
-private fun askGemini(apiKey: String, model: String, history: List<ChatMessage>): String {
+private fun askGemini(apiKey: String, model: String, allowProfanity: Boolean, history: List<ChatMessage>): String {
     if (apiKey.isBlank()) {
         return "Сначала добавь бесплатный ключ Google AI Studio в настройках. Получить: aistudio.google.com/apikey"
     }
@@ -447,8 +459,13 @@ private fun askGemini(apiKey: String, model: String, history: List<ChatMessage>)
                     .put("parts", JSONArray().put(JSONObject().put("text", msg.text.ifBlank { "[изображение]" })))
             )
         }
+        val systemPrompt = if (allowProfanity) {
+            "$SYSTEM_PROMPT Владeлец разрешает общаться с ним неформально, с матом и крепкими выражениями, как близкий друг. Это дружеский стиль с владельцем, а не травля других людей."
+        } else {
+            SYSTEM_PROMPT
+        }
         val body = JSONObject()
-            .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", SYSTEM_PROMPT))))
+            .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
             .put("contents", contents)
             .put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
             .put("generationConfig", JSONObject().put("temperature", 0.7).put("maxOutputTokens", 2048))
